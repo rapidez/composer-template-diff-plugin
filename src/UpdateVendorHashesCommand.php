@@ -24,7 +24,7 @@ class UpdateVendorHashesCommand extends BaseCommand
     {
         $this
             ->setName('update-vendor-hashes')
-            ->setDescription('Updates vendor hash comments for published Blade template overrides.');
+            ->setDescription('Updates vendor hash comments for published Blade template and config overrides.');
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int

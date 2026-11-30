@@ -6,6 +6,9 @@ namespace Rapidez\ComposerTemplateDiffPlugin;
 
 use Composer\Composer;
 use Composer\IO\IOInterface;
+use Rapidez\ComposerTemplateDiffPlugin\HashComment\BladeHashComment;
+use Rapidez\ComposerTemplateDiffPlugin\HashComment\HashCommentInterface;
+use Rapidez\ComposerTemplateDiffPlugin\HashComment\PhpHashComment;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 
@@ -22,60 +25,129 @@ class TemplateHashUpdater
         $projectRoot = dirname($vendorDir);
         $publishPaths = $this->resolvePublishPaths($projectRoot);
 
-        if ($publishPaths === []) {
-            $io->write('<comment>[rapidez-template-diff] No publishable view paths found.</comment>');
+        $blade = new BladeHashComment();
+        $php = new PhpHashComment();
 
-            return;
+        if ($publishPaths['views'] === []) {
+            $io->write('<comment>[rapidez-template-diff] No publishable view paths found.</comment>');
+        } else {
+            $files = $this->collectViewFiles($projectRoot, $publishPaths['views'], $blade);
+            $this->report($io, 'view', $this->applyHashes($files, $blade));
         }
 
-        [$updated, $missingSource] = $this->updateViewHashes($projectRoot, $publishPaths);
-
-        $io->write(sprintf('<info>[rapidez-template-diff] Updated %d view override hash(es).</info>', $updated));
-
-        if ($missingSource > 0) {
-            $io->write(sprintf('<comment>[rapidez-template-diff] Skipped %d file(s) without matching source view.</comment>', $missingSource));
+        if ($publishPaths['config'] === []) {
+            $io->write('<comment>[rapidez-template-diff] No publishable config paths found.</comment>');
+        } else {
+            $files = $this->collectConfigFiles($publishPaths['config'], $php);
+            $this->report($io, 'config', $this->applyHashes($files, $php));
         }
     }
 
     /**
-     * @return array<string, string>
+     * @param array{updated: int, missingSource: int, unsupported: int} $result
+     */
+    private function report(IOInterface $io, string $type, array $result): void
+    {
+        $io->write(sprintf('<info>[rapidez-template-diff] Updated %d %s override hash(es).</info>', $result['updated'], $type));
+
+        if ($result['missingSource'] > 0) {
+            $io->write(sprintf('<comment>[rapidez-template-diff] Skipped %d %s file(s) without matching source.</comment>', $result['missingSource'], $type));
+        }
+
+        if ($result['unsupported'] > 0) {
+            $io->write(sprintf('<comment>[rapidez-template-diff] Skipped %d %s file(s) that do not support a hash comment.</comment>', $result['unsupported'], $type));
+        }
+    }
+
+    /**
+     * @return array{views: array<string, string>, config: array<string, string>}
      */
     private function resolvePublishPaths(string $projectRoot): array
     {
+        $empty = ['views' => [], 'config' => []];
         $artisan = $projectRoot.'/artisan';
 
         if (!is_file($artisan)) {
-            return [];
+            return $empty;
         }
 
         $command = sprintf(
             '%s artisan tinker --execute=%s',
             escapeshellarg(PHP_BINARY),
-            escapeshellarg("echo json_encode(\\Illuminate\\Support\\ServiceProvider::pathsToPublish(null, 'views'));"),
+            escapeshellarg(
+                "echo json_encode(["
+                ."'views' => \\Illuminate\\Support\\ServiceProvider::pathsToPublish(null, 'views'), "
+                ."'all' => \\Illuminate\\Support\\ServiceProvider::pathsToPublish(), "
+                ."'config_path' => config_path()"
+                ."]);"
+            ),
         );
 
         $output = $this->runInProjectRoot($command, $projectRoot);
         $json = $this->extractJsonObject($output);
 
         if ($json === null) {
-            return [];
+            return $empty;
         }
 
         $decoded = json_decode($json, true);
 
         if (!is_array($decoded)) {
+            return $empty;
+        }
+
+        $configPath = is_string($decoded['config_path'] ?? null) ? $decoded['config_path'] : null;
+
+        return [
+            'views' => $this->stringPairs($decoded['views'] ?? []),
+            'config' => $configPath === null
+                ? []
+                : $this->filterPathsWithinRoot($this->stringPairs($decoded['all'] ?? []), $configPath),
+        ];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function stringPairs(mixed $paths): array
+    {
+        if (!is_array($paths)) {
             return [];
         }
 
-        $publishPaths = [];
+        $pairs = [];
 
-        foreach ($decoded as $source => $target) {
+        foreach ($paths as $source => $target) {
             if (is_string($source) && is_string($target)) {
-                $publishPaths[$source] = $target;
+                $pairs[$source] = $target;
             }
         }
 
-        return $publishPaths;
+        return $pairs;
+    }
+
+    /**
+     * Keep only the publish paths whose target is inside the given root.
+     * Publish tags for config files are not consistent between packages,
+     * so the target location is used to find config files.
+     *
+     * @param array<string, string> $publishPaths
+     * @return array<string, string>
+     */
+    private function filterPathsWithinRoot(array $publishPaths, string $root): array
+    {
+        $resolvedRoot = realpath($root) ?: $root;
+        $filtered = [];
+
+        foreach ($publishPaths as $source => $target) {
+            $resolvedTarget = realpath($target) ?: $target;
+
+            if ($this->isWithinRoot($resolvedRoot, $resolvedTarget) || $this->isWithinRoot($root, $target)) {
+                $filtered[$source] = $target;
+            }
+        }
+
+        return $filtered;
     }
 
     private function runInProjectRoot(string $command, string $projectRoot): string
@@ -123,30 +195,18 @@ class TemplateHashUpdater
 
     /**
      * @param array<string, string> $publishPaths
-     * @return array{int, int}
+     * @return array<string, string|null> Override path => source path, null when no source exists.
      */
-    private function updateViewHashes(string $projectRoot, array $publishPaths): array
+    private function collectViewFiles(string $projectRoot, array $publishPaths, HashCommentInterface $hashComment): array
     {
         $themeRoots = [];
-        $themesPath = $projectRoot.'/resources/themes';
+        $themePaths = glob($projectRoot.'/resources/themes/*', GLOB_ONLYDIR) ?: [];
 
-        if (is_dir($themesPath)) {
-            $themePaths = glob($themesPath.'/*');
-
-            if ($themePaths === false) {
-                $themePaths = [];
-            }
-
-            foreach ($themePaths as $themePath) {
-                if (is_dir($themePath)) {
-                    $themeRoots[] = realpath($themePath) ?: $themePath;
-                }
-            }
+        foreach ($themePaths as $themePath) {
+            $themeRoots[] = realpath($themePath) ?: $themePath;
         }
 
-        $updated = 0;
-        $missingSource = 0;
-        $processedFiles = [];
+        $files = [];
 
         foreach ($publishPaths as $sourceRoot => $targetRoot) {
             $resolvedSourceRoot = realpath($sourceRoot) ?: $sourceRoot;
@@ -162,61 +222,113 @@ class TemplateHashUpdater
             }
 
             foreach ($overrideRoots as $overrideRoot) {
-                if (!is_dir($overrideRoot)) {
-                    continue;
-                }
-
-                $iterator = new RecursiveIteratorIterator(
-                    new RecursiveDirectoryIterator($overrideRoot, RecursiveDirectoryIterator::SKIP_DOTS)
-                );
-
-                foreach ($iterator as $fileInfo) {
-                    if (!$fileInfo instanceof \SplFileInfo) {
-                        continue;
-                    }
-
-                    $overridePath = $fileInfo->getPathname();
-
-                    if (!str_ends_with($overridePath, '.blade.php')) {
-                        continue;
-                    }
-
-                    $dedupeKey = realpath($overridePath) ?: $overridePath;
-
-                    if (isset($processedFiles[$dedupeKey])) {
-                        continue;
-                    }
-
-                    $sourceFile = $this->resolveSourceFile($overrideRoot, $overridePath, $resolvedSourceRoot);
-
-                    if ($sourceFile === null) {
-                        $missingSource++;
-                        continue;
-                    }
-
-                    $content = (string) file_get_contents($overridePath);
-
-                    $hashLine = '{{-- vendor-hash:'.md5_file($sourceFile).' --}}';
-                    $newLine = str_contains($content, "\r\n") ? "\r\n" : "\n";
-
-                    if (preg_match('/^\{\{--\s*vendor-hash:[^\r\n]*--\}\}(\r?\n)?/', $content, $match) === 1) {
-                        $replacement = $hashLine.($match[1] ?? $newLine);
-                        $updatedContent = (string) preg_replace('/^\{\{--\s*vendor-hash:[^\r\n]*--\}\}(\r?\n)?/', $replacement, $content, 1);
-                    } else {
-                        $updatedContent = $hashLine.$newLine.$content;
-                    }
-
-                    if ($updatedContent !== $content) {
-                        file_put_contents($overridePath, $updatedContent);
-                        $updated++;
-                    }
-
-                    $processedFiles[$dedupeKey] = true;
+                foreach ($this->filesInDirectory($overrideRoot, $hashComment->fileSuffix()) as $overridePath) {
+                    $this->addFile($files, $overridePath, $this->resolveSourceFile($overrideRoot, $overridePath, $resolvedSourceRoot));
                 }
             }
         }
 
-        return [$updated, $missingSource];
+        return $files;
+    }
+
+    /**
+     * Config publish paths can map a single file to a file,
+     * or a directory to a directory.
+     *
+     * @param array<string, string> $publishPaths
+     * @return array<string, string|null> Override path => source path, null when no source exists.
+     */
+    private function collectConfigFiles(array $publishPaths, HashCommentInterface $hashComment): array
+    {
+        $files = [];
+
+        foreach ($publishPaths as $source => $target) {
+            $resolvedSource = realpath($source) ?: $source;
+            $resolvedTarget = realpath($target) ?: $target;
+
+            if (is_file($resolvedTarget)) {
+                if (str_ends_with($resolvedTarget, $hashComment->fileSuffix())) {
+                    $this->addFile($files, $resolvedTarget, is_file($resolvedSource) ? $resolvedSource : null);
+                }
+
+                continue;
+            }
+
+            foreach ($this->filesInDirectory($resolvedTarget, $hashComment->fileSuffix()) as $overridePath) {
+                $this->addFile($files, $overridePath, $this->resolveSourceFile($resolvedTarget, $overridePath, $resolvedSource));
+            }
+        }
+
+        return $files;
+    }
+
+    /**
+     * Adds the file once. A later match with a source replaces an earlier match without a source.
+     *
+     * @param array<string, string|null> $files
+     */
+    private function addFile(array &$files, string $overridePath, ?string $sourceFile): void
+    {
+        $key = realpath($overridePath) ?: $overridePath;
+
+        if (($files[$key] ?? null) === null) {
+            $files[$key] = $sourceFile;
+        }
+    }
+
+    /**
+     * @param array<string, string|null> $files Override path => source path.
+     * @return array{updated: int, missingSource: int, unsupported: int}
+     */
+    private function applyHashes(array $files, HashCommentInterface $hashComment): array
+    {
+        $result = ['updated' => 0, 'missingSource' => 0, 'unsupported' => 0];
+
+        foreach ($files as $overridePath => $sourceFile) {
+            if ($sourceFile === null) {
+                $result['missingSource']++;
+                continue;
+            }
+
+            $content = (string) file_get_contents($overridePath);
+            $updatedContent = $hashComment->apply($content, (string) md5_file($sourceFile));
+
+            if ($updatedContent === null) {
+                $result['unsupported']++;
+                continue;
+            }
+
+            if ($updatedContent !== $content) {
+                file_put_contents($overridePath, $updatedContent);
+                $result['updated']++;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function filesInDirectory(string $directory, string $suffix): array
+    {
+        if (!is_dir($directory)) {
+            return [];
+        }
+
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($directory, RecursiveDirectoryIterator::SKIP_DOTS)
+        );
+
+        $files = [];
+
+        foreach ($iterator as $fileInfo) {
+            if ($fileInfo instanceof \SplFileInfo && $fileInfo->isFile() && str_ends_with($fileInfo->getPathname(), $suffix)) {
+                $files[] = $fileInfo->getPathname();
+            }
+        }
+
+        return $files;
     }
 
     private function targetWithinResourcesViews(string $targetRoot): ?string
