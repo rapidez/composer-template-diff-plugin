@@ -1,11 +1,29 @@
 # Rapidez Composer template diff plugin
 
-This composer plugin will create hashes of the original template in published templates after a `composer update`.
-This way you have a clear indication that a template you have overwritten has been changed.
+This composer plugin will create hashes of the original file in published templates and config files after a `composer update`.
+This way you have a clear indication that a template or config file you have overwritten has been changed.
+
+### Blade templates
 
 It will add a `{{-- vendor-hash:VENDOR_FILE_MD5_HASH --}}` comment to the top of your blade files.
 
 It will use the `views` publishables for this so make sure your views are publishable under the `views` tag.
+
+### Config files
+
+It will add a `// vendor-hash:VENDOR_FILE_MD5_HASH` comment directly after the opening `<?php` tag of your config files:
+
+```php
+<?php
+// vendor-hash:VENDOR_FILE_MD5_HASH
+
+return [
+    // ...
+];
+```
+
+All publishables with a target inside `config_path()` are used, regardless of the publish tag.
+Config files that do not start with `<?php` on its own line are skipped.
 
 ## Installation
 
@@ -18,7 +36,7 @@ composer require (--dev) rapidez/composer-template-diff-plugin
 You can also run manually update the hashes with:
 
 ```shell
-composer update-vendor-hashes`
+composer update-vendor-hashes
 ```
 
 This will also automatically run after updating any packages.
