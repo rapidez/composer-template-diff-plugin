@@ -12,7 +12,7 @@ class PhpHashComment implements HashCommentInterface
 {
     private const OPEN_TAG_PATTERN = '/^<\?php[ \t]*(\r?\n)/';
 
-    private const HASH_PATTERN = '/^(<\?php[ \t]*\r?\n)\/\/[ \t]*vendor-hash:[^\r\n]*(\r?\n)?/';
+    private const HASH_PATTERN = '/^([ \t]*)\/\/[ \t]*vendor-hash:[^\r\n]*/m';
 
     public function fileSuffix(): string
     {
@@ -39,7 +39,7 @@ class PhpHashComment implements HashCommentInterface
 
         return (string) preg_replace_callback(
             self::HASH_PATTERN,
-            fn (array $match) => $match[1].$hashLine.(($match[2] ?? '') !== '' ? $match[2] : $newLine),
+            fn (array $match) => $match[1].$hashLine,
             $content,
             1,
         );
